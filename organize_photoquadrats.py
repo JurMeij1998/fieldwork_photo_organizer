@@ -57,6 +57,7 @@ and answer the prompts. (Advanced: pass values as flags, see --help.)
 import argparse
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -134,7 +135,10 @@ else:
 MOVE_INSTEAD = False          # False = copy (safe, keeps originals); True = move
 DEPTH_ORDER = ["15", "5", "0"]   # deepest-first, used for output ordering
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".heif"}
-EXIF_DATETIME_ORIGINAL = 36867   # EXIF tag id for DateTimeOriginal
+EXIF_IFD = 0x8769                 # pointer to the EXIF sub-IFD within IFD0
+EXIF_DATETIME_ORIGINAL = 36867   # DateTimeOriginal  (lives in the EXIF sub-IFD)
+EXIF_DATETIME_DIGITIZED = 36868  # DateTimeDigitized (lives in the EXIF sub-IFD)
+EXIF_DATETIME = 306              # DateTime (IFD0; last-resort fallback)
 
 # Incoming subfolder name (normalised) -> guideline depth code
 DEPTH_CODE = {"15": "15", "5": "5", "1": "0", "0": "0"}
@@ -151,15 +155,29 @@ def normalize_depth_name(name):
     return s
 
 
+def natural_key(s):
+    """Sort key so 'IMG_2' comes before 'IMG_10' (numeric-aware, not ASCII)."""
+    return [int(chunk) if chunk.isdigit() else chunk.lower()
+            for chunk in re.split(r"(\d+)", s)]
+
+
 def get_shutter_time(path):
     """Return a datetime from EXIF DateTimeOriginal, or None if unavailable."""
     try:
         with Image.open(path) as im:
             exif = im.getexif()
-            raw = exif.get(EXIF_DATETIME_ORIGINAL) or exif.get(306)
+            # DateTimeOriginal/Digitized live in the EXIF sub-IFD, not IFD0, so
+            # exif.get(36867) alone misses them for most cameras/phones.
+            try:
+                sub = exif.get_ifd(EXIF_IFD)
+            except Exception:
+                sub = {}
+            raw = (sub.get(EXIF_DATETIME_ORIGINAL)
+                   or sub.get(EXIF_DATETIME_DIGITIZED)
+                   or exif.get(EXIF_DATETIME))
             if not raw:
-                log.warning("No EXIF DateTimeOriginal found for '%s'; this "
-                            "photo will fall back to filename ordering.", path)
+                log.warning("No EXIF shutter time found for '%s'; this photo "
+                            "will fall back to filename ordering.", path)
                 return None
             try:
                 return datetime.strptime(str(raw).strip(), "%Y:%m:%d %H:%M:%S")
@@ -199,7 +217,7 @@ def order_images(images):
         log.warning("%d of %d photo(s) lack a usable EXIF shutter time; "
                     "ordering this depth by FILENAME instead of shutter time.",
                     missing, len(images))
-    return sorted(images, key=lambda pt: os.path.basename(pt[0]).lower()), False
+    return sorted(images, key=lambda pt: natural_key(os.path.basename(pt[0]))), False
 
 
 def find_depth_folders(source):
@@ -269,6 +287,15 @@ def prompt(text, default=None):
     return val or (default or "")
 
 
+def valid_date(s):
+    """True if s is a real calendar date in DD-MM-YYYY form."""
+    try:
+        datetime.strptime(s.strip(), "%d-%m-%Y")
+        return True
+    except ValueError:
+        return False
+
+
 def derive_date(source):
     """Best-guess DD-MM-YYYY from the earliest EXIF time across all depths."""
     matched, _ = find_depth_folders(source)
@@ -306,8 +333,18 @@ def run_interactive(args):
     if not site.isdigit():
         sys.exit("Site must be a number.")
 
-    date_str = args.date or prompt("Sampling date (DD-MM-YYYY)",
-                                   derive_date(source))
+    if args.date:
+        date_str = args.date.strip()
+        if not valid_date(date_str):
+            sys.exit(f"--date '{date_str}' is not a valid DD-MM-YYYY date.")
+    else:
+        default_date = derive_date(source)
+        while True:
+            date_str = prompt("Sampling date (DD-MM-YYYY)", default_date)
+            if valid_date(date_str):
+                break
+            print(f"  '{date_str}' is not a valid DD-MM-YYYY date -- please "
+                  "try again (e.g. 26-05-2026).")
 
     dest_root = args.dest or prompt(
         "Destination root folder (where LOCATION folders live)",
@@ -320,6 +357,14 @@ def run_interactive(args):
     except ValueError as e:
         sys.exit("\nERROR: " + str(e))
 
+    # Warn if this site/date has already been organised before.
+    site_dir = os.path.join(dest_root, loc_folder, f"{code}_{site}_{date_str}")
+    already_populated = os.path.isdir(site_dir) and any(os.scandir(site_dir))
+    if already_populated:
+        log.warning("Destination already exists and is not empty: %s", site_dir)
+        log.warning("Files whose names already exist there will be SKIPPED, "
+                    "not overwritten.")
+
     # Preview -------------------------------------------------------------
     print("\n" + "-" * 64)
     print("PREVIEW  (nothing has been written yet)")
@@ -330,6 +375,9 @@ def run_interactive(args):
     print(f"Action        : {'MOVE' if MOVE_INSTEAD else 'COPY'} into {dest_root}")
     print("Depth folders detected:")
     for depth, count, used_time in summary:
+        if count == 0:
+            print(f"   {depth:>2} m-range : (empty -- folder found but no images)")
+            continue
         order_note = ("by shutter time" if used_time
                       else "by FILENAME (some photos lack EXIF time)")
         print(f"   {depth:>2} m-range : {count:>3} photo(s), numbered {order_note}")
@@ -339,36 +387,104 @@ def run_interactive(args):
     for src, dst in plan[:3]:
         print(f"   {os.path.basename(src):28} ->  {os.path.relpath(dst, dest_root)}")
 
-    if input("\nProceed? [y/N] ").strip().lower() != "y":
+    if args.yes:
+        print("\n--yes given: proceeding without confirmation.")
+    elif input("\nProceed? [y/N] ").strip().lower() != "y":
         sys.exit("Cancelled. No files written.")
 
     # Execute -------------------------------------------------------------
-    written = 0
-    for src, dst in plan:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.exists(dst):
-            print(f"  SKIP (exists): {os.path.relpath(dst, dest_root)}")
-            continue
-        if MOVE_INSTEAD:
-            shutil.move(src, dst)
-        else:
-            shutil.copy2(src, dst)
-        written += 1
-    print(f"\nDone. {written} file(s) written under "
-          f"{os.path.join(dest_root, loc_folder)}")
+    action = "move" if MOVE_INSTEAD else "copy"
+    total = len(plan)
+    written = skipped = failed = 0
+    for i, (src, dst) in enumerate(plan, start=1):
+        rel = os.path.relpath(dst, dest_root)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.exists(dst):
+                skipped += 1
+                log.warning("Skipping (already exists): %s", rel)
+                continue
+            if MOVE_INSTEAD:
+                shutil.move(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            written += 1
+            # In-place progress line (overwritten each file).
+            print(f"  {action.capitalize()}ing {i}/{total} ... {rel}",
+                  end="\r", flush=True)
+        except Exception as e:
+            failed += 1
+            log.error("Failed to %s '%s' -> '%s': %s", action, src, rel, e)
+    print()  # end the progress line
+
+    print(f"\nDone. {written} file(s) written"
+          + (f", {skipped} skipped" if skipped else "")
+          + (f", {failed} FAILED" if failed else "")
+          + f" under {os.path.join(dest_root, loc_folder)}")
+    if failed:
+        log.warning("%d file(s) could not be written -- see the errors above.",
+                    failed)
     print("Reminder: back up to external drive(s) + cloud, and update the "
           "metadata Excel file.")
 
 
+def _pause():
+    """Keep the console window open so users can read the output.
+
+    Only pauses on an interactive console (e.g. double-clicked on Windows);
+    does nothing when output is piped/redirected or run non-interactively.
+    """
+    try:
+        if sys.stdin and sys.stdin.isatty():
+            input("\nPress Enter to close...")
+    except Exception:
+        pass
+
+
 def main():
-    ap = argparse.ArgumentParser(description="CaRe photoquadrat organiser (v2)")
+    ap = argparse.ArgumentParser(
+        description="CaRe photoquadrat organiser (v2)",
+        epilog="Example (skip the prompts):\n"
+               "  python organize_photoquadrats.py --source ./Site2 "
+               "--location Lesvos --site 2 --date 26-05-2026 --yes",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", help="site folder containing 15m/5m/1m subfolders")
     ap.add_argument("--location", help="full location/island name, e.g. Lesvos")
     ap.add_argument("--site", help="sampling site number")
     ap.add_argument("--date", help="sampling date DD-MM-YYYY")
     ap.add_argument("--dest", help="destination root folder")
+    ap.add_argument("-y", "--yes", action="store_true",
+                    help="skip the confirmation prompt (for repeat/automated use)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="show extra (debug) logging")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="only show warnings and errors")
     args = ap.parse_args()
-    run_interactive(args)
+
+    if args.verbose:
+        log.setLevel(logging.DEBUG)
+    elif args.quiet:
+        log.setLevel(logging.WARNING)
+
+    try:
+        run_interactive(args)
+    except KeyboardInterrupt:
+        print("\nCancelled by user. No further files written.")
+        _pause()
+    except SystemExit as e:
+        # sys.exit("message") -- show the message before the window closes.
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            _pause()
+            sys.exit(1)
+        _pause()
+        raise
+    except Exception:
+        log.exception("Unexpected error -- the run did not finish.")
+        _pause()
+        sys.exit(1)
+    else:
+        _pause()
 
 
 if __name__ == "__main__":
