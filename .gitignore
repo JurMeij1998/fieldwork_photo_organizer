@@ -1,0 +1,52 @@
+# --- Photos & field data (never commit image/data files) ---
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+*.heic
+*.heif
+*.raw
+*.cr2
+*.nef
+*.arw
+*.mp4
+*.mov
+*.wav
+
+# Common field data / output files
+*.csv
+*.xlsx
+*.xls
+
+# Folders you might create while testing
+test_src/
+test_dest/
+raw/
+output/
+LESVOS/
+KEFALONIA/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# --- Editors / OS cruft ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
