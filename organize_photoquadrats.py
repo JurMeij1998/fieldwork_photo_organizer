@@ -55,11 +55,21 @@ and answer the prompts. (Advanced: pass values as flags, see --help.)
 """
 
 import argparse
+import logging
 import os
 import shutil
 import subprocess
 import sys
 from datetime import datetime
+
+# Console logger. Warnings/errors go to stderr so they stand out from the
+# normal interactive prompts printed to stdout.
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(levelname)s] %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("organize_photoquadrats")
 
 
 def _pip_install(package):
@@ -70,10 +80,13 @@ def _pip_install(package):
         return True
     except subprocess.CalledProcessError:
         # Some Linux Pythons are "externally managed"; this flag allows install.
+        log.info("Plain install of '%s' failed; retrying with "
+                 "--break-system-packages...", package)
         try:
             subprocess.check_call(base + ["--break-system-packages"])
             return True
-        except Exception:
+        except Exception as e:
+            log.error("Failed to install '%s': %s", package, e)
             return False
 
 
@@ -83,27 +96,37 @@ def _ensure(package, import_name=None, required=True):
     try:
         return __import__(import_name)
     except ImportError:
-        print(f"'{package}' is not installed -- installing it now "
-              "(this only happens once)...")
+        log.info("'%s' is not installed -- installing it now "
+                 "(this only happens once)...", package)
         if _pip_install(package):
-            return __import__(import_name)
-        msg = (f"Could not auto-install '{package}'.\n"
+            try:
+                return __import__(import_name)
+            except ImportError as e:
+                log.error("'%s' installed but could not be imported: %s",
+                          package, e)
+        msg = (f"Could not auto-install '{package}'. "
                f"Please install it manually:  pip install {package}")
         if required:
             sys.exit(msg)
-        print(msg)
+        log.warning(msg)
         return None
 
 
 _ensure("pillow", "PIL")
 from PIL import Image
 
-# Optional HEIC support (iPhone). Ignored silently if not installed.
-try:
-    import pillow_heif  # type: ignore
-    pillow_heif.register_heif_opener()
-except Exception:
-    pass
+# HEIC support (iPhone). Auto-installed like Pillow; treated as optional so the
+# script still runs for non-HEIC photos if the install fails.
+_pillow_heif = _ensure("pillow-heif", "pillow_heif", required=False)
+if _pillow_heif is not None:
+    try:
+        _pillow_heif.register_heif_opener()
+    except Exception as e:
+        log.warning("pillow-heif is installed but could not register the HEIC "
+                    "opener (%s); HEIC/HEIF photos may not be readable.", e)
+else:
+    log.warning("pillow-heif is not available; HEIC/HEIF (iPhone) photos will "
+                "not be readable.")
 
 # ---------------------------------------------------------------------------
 # Settings you may want to tweak
@@ -135,9 +158,22 @@ def get_shutter_time(path):
             exif = im.getexif()
             raw = exif.get(EXIF_DATETIME_ORIGINAL) or exif.get(306)
             if not raw:
+                log.warning("No EXIF DateTimeOriginal found for '%s'; this "
+                            "photo will fall back to filename ordering.", path)
                 return None
-            return datetime.strptime(str(raw).strip(), "%Y:%m:%d %H:%M:%S")
-    except Exception:
+            try:
+                return datetime.strptime(str(raw).strip(), "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                log.warning("EXIF timestamp %r for '%s' is not in the expected "
+                            "'YYYY:MM:DD HH:MM:SS' format; ignoring it.",
+                            str(raw).strip(), path)
+                return None
+    except FileNotFoundError:
+        log.error("Could not read '%s': file not found.", path)
+        return None
+    except Exception as e:
+        log.warning("Could not read EXIF time from '%s' (%s: %s).",
+                    path, type(e).__name__, e)
         return None
 
 
@@ -158,6 +194,11 @@ def order_images(images):
     """
     if images and all(t is not None for _, t in images):
         return sorted(images, key=lambda pt: pt[1]), True
+    missing = sum(1 for _, t in images if t is None)
+    if images:
+        log.warning("%d of %d photo(s) lack a usable EXIF shutter time; "
+                    "ordering this depth by FILENAME instead of shutter time.",
+                    missing, len(images))
     return sorted(images, key=lambda pt: os.path.basename(pt[0]).lower()), False
 
 
@@ -236,6 +277,9 @@ def derive_date(source):
         for folder in folders:
             times += [t for _, t in gather_images(folder) if t]
     if not times:
+        log.warning("Could not derive the sampling date from EXIF data (no "
+                    "photo had a usable shutter time); defaulting to today. "
+                    "Please double-check the date at the prompt.")
         return datetime.now().strftime("%d-%m-%Y")
     return min(times).strftime("%d-%m-%Y")
 
